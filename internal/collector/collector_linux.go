@@ -5,6 +5,7 @@ package collector
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/user"
@@ -13,9 +14,15 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/karol-broda/snitch/internal/errutil"
+	"github.com/m-lab/tcp-info/inetdiag"
+	"github.com/m-lab/tcp-info/tcp"
+	"github.com/vishvananda/netlink/nl"
+	"golang.org/x/sys/unix"
 )
 
 // set SNITCH_DEBUG_TIMING=1 to enable timing diagnostics
@@ -82,17 +89,30 @@ func (dc *DefaultCollector) GetConnections() ([]Connection, error) {
 
 	var connections []Connection
 
-	parseStart := time.Now()
-	tcpConns, err := parseProcNet("/proc/net/tcp", "tcp", 4, inodeMap)
-	if err == nil {
+	// Try netlink for TCP (much richer data)
+	netlinkStart := time.Now()
+	tcpConns, err := getTCPConnectionsNetlink(inodeMap)
+	logTiming("getTCPConnectionsNetlink", netlinkStart, fmt.Sprintf("%d TCP connections", len(tcpConns)))
+
+	if err != nil {
+		// Fallback to /proc parsing if netlink fails
+		parseStart := time.Now()
+		tcpConns, err = parseProcNet("/proc/net/tcp", "tcp", 4, inodeMap)
+		if err == nil {
+			connections = append(connections, tcpConns...)
+		}
+
+		tcpConns6, err := parseProcNet("/proc/net/tcp6", "tcp6", 6, inodeMap)
+		if err == nil {
+			connections = append(connections, tcpConns6...)
+		}
+		logTiming("parseProcNet TCP fallback", parseStart)
+	} else {
 		connections = append(connections, tcpConns...)
 	}
 
-	tcpConns6, err := parseProcNet("/proc/net/tcp6", "tcp6", 6, inodeMap)
-	if err == nil {
-		connections = append(connections, tcpConns6...)
-	}
-
+	// UDP still uses /proc (netlink INET_DIAG doesn't provide useful extra info for UDP)
+	parseStart := time.Now()
 	udpConns, err := parseProcNet("/proc/net/udp", "udp", 4, inodeMap)
 	if err == nil {
 		connections = append(connections, udpConns...)
@@ -102,9 +122,254 @@ func (dc *DefaultCollector) GetConnections() ([]Connection, error) {
 	if err == nil {
 		connections = append(connections, udpConns6...)
 	}
-	logTiming("parseProcNet (all)", parseStart, fmt.Sprintf("%d connections", len(connections)))
+	logTiming("parseProcNet UDP", parseStart, fmt.Sprintf("%d UDP connections", len(udpConns)+len(udpConns6)))
 
 	return connections, nil
+}
+
+// getTCPConnectionsNetlink uses netlink INET_DIAG to get TCP connections with full stats
+func getTCPConnectionsNetlink(inodeMap map[int64]*processInfo) ([]Connection, error) {
+	// Create netlink socket
+	s, err := nl.Subscribe(unix.NETLINK_SOCK_DIAG)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create netlink socket: %w", err)
+	}
+	defer s.Close()
+
+	var allConns []Connection
+
+	// Get IPv4 TCP connections
+	ipv4Conns, err := queryTCPSockets(s, unix.AF_INET, inodeMap)
+	if err == nil {
+		allConns = append(allConns, ipv4Conns...)
+	}
+
+	// Get IPv6 TCP connections
+	ipv6Conns, err := queryTCPSockets(s, unix.AF_INET6, inodeMap)
+	if err == nil {
+		allConns = append(allConns, ipv6Conns...)
+	}
+
+	return allConns, nil
+}
+
+func queryTCPSockets(s *nl.NetlinkSocket, family uint8, inodeMap map[int64]*processInfo) ([]Connection, error) {
+	// Build request for all TCP states with full info
+	msg := inetdiag.NewReqV2(family, unix.IPPROTO_TCP, ^uint32(0)) // all states
+
+	// Request all extended info
+	msg.IDiagExt = (1 << (inetdiag.INET_DIAG_INFO - 1)) | // TCPInfo
+		(1 << (inetdiag.INET_DIAG_MEMINFO - 1)) | // Memory info
+		(1 << (inetdiag.INET_DIAG_SKMEMINFO - 1)) | // Socket memory
+		(1 << (inetdiag.INET_DIAG_CONG - 1)) // Congestion algo
+
+	req := nl.NewNetlinkRequest(
+		inetdiag.SOCK_DIAG_BY_FAMILY,
+		syscall.NLM_F_DUMP|syscall.NLM_F_REQUEST,
+	)
+	req.AddData(msg)
+
+	// Send request
+	if err := s.Send(req); err != nil {
+		return nil, fmt.Errorf("failed to send netlink request: %w", err)
+	}
+
+	// Receive responses
+	msgs, _, err := s.Receive()
+	if err != nil {
+		return nil, fmt.Errorf("failed to receive netlink response: %w", err)
+	}
+
+	var connections []Connection
+	ipVersion := 4
+	if family == unix.AF_INET6 {
+		ipVersion = 6
+	}
+
+	// Parse each message
+	for _, msg := range msgs {
+		if msg.Header.Type == unix.NLMSG_DONE {
+			break
+		}
+		if msg.Header.Type == unix.NLMSG_ERROR {
+			continue
+		}
+
+		conn, err := parseNetlinkMessage(msg.Data, ipVersion, inodeMap)
+		if err != nil {
+			continue
+		}
+
+		connections = append(connections, conn)
+	}
+
+	return connections, nil
+}
+
+func parseNetlinkMessage(data []byte, ipVersion int, inodeMap map[int64]*processInfo) (Connection, error) {
+	// Split into InetDiagMsg and attributes
+	rawMsg, attrData := inetdiag.SplitInetDiagMsg(data)
+	if rawMsg == nil {
+		return Connection{}, fmt.Errorf("failed to split message")
+	}
+
+	// Parse the InetDiagMsg
+	diagMsg, err := rawMsg.Parse()
+	if err != nil {
+		return Connection{}, fmt.Errorf("failed to parse InetDiagMsg: %w", err)
+	}
+
+	// Get socket addresses
+	sockID := diagMsg.ID.GetSockID()
+
+	proto := "tcp"
+	if ipVersion == 6 {
+		proto = "tcp6"
+	}
+
+	conn := Connection{
+		TS:        time.Now(),
+		Proto:     proto,
+		IPVersion: fmt.Sprintf("IPv%d", ipVersion),
+		State:     getTCPStateName(diagMsg.IDiagState),
+		Laddr:     sockID.SrcIP,
+		Lport:     int(sockID.SPort),
+		Raddr:     sockID.DstIP,
+		Rport:     int(sockID.DPort),
+		Inode:     int64(diagMsg.IDiagInode),
+	}
+
+	// Match to process via inode
+	if procInfo, exists := inodeMap[conn.Inode]; exists {
+		conn.PID = procInfo.pid
+		conn.Process = procInfo.command
+		conn.Cmdline = procInfo.cmdline
+		conn.Cwd = procInfo.cwd
+		conn.UID = procInfo.uid
+		conn.User = procInfo.user
+	}
+
+	conn.Interface = guessNetworkInterface(conn.Laddr)
+
+	// Parse attributes for extended TCP info
+	attrs := parseAttributes(attrData)
+	for _, attr := range attrs {
+		switch attr.Type {
+		case inetdiag.INET_DIAG_INFO:
+			// Parse TCPInfo
+			if tcpInfo := parseTCPInfo(attr.Data); tcpInfo != nil {
+				enrichWithTCPInfo(&conn, tcpInfo)
+			}
+		case inetdiag.INET_DIAG_MEMINFO:
+			// Parse memory info if needed
+		case inetdiag.INET_DIAG_CONG:
+			// Parse congestion control algorithm name
+			if len(attr.Data) > 0 {
+				conn.CongestionAlgo = string(bytes.TrimRight(attr.Data, "\x00"))
+			}
+		}
+	}
+
+	return conn, nil
+}
+
+func enrichWithTCPInfo(conn *Connection, ti *tcp.LinuxTCPInfo) {
+	// Populate old RttMs field (milliseconds) for backward compatibility
+	conn.RttMs = float64(ti.RTT) / 1000.0
+
+	// Populate old byte counter fields
+	conn.RxBytes = int64(ti.BytesReceived)
+	conn.TxBytes = int64(ti.BytesSent)
+
+	// New latency metrics (microseconds)
+	conn.RTT = uint32(ti.RTT)
+	conn.RTTVar = uint32(ti.RTTVar)
+	conn.MinRTT = uint32(ti.MinRTT)
+
+	// Send rate metrics
+	conn.PacingRate = uint64(ti.PacingRate)
+	conn.MaxPacingRate = uint64(ti.MaxPacingRate)
+	conn.DeliveryRate = uint64(ti.DeliveryRate)
+
+	// Window and congestion metrics
+	conn.SendMSS = uint32(ti.SndMSS)
+	conn.RecvMSS = uint32(ti.RcvMSS)
+	conn.CWND = ti.SndCwnd
+	conn.SSThresh = ti.SndSsThresh
+
+	// Byte counters (new fields)
+	conn.BytesAcked = uint64(ti.BytesAcked)
+	conn.BytesSent = uint64(ti.BytesSent)
+	conn.BytesReceived = uint64(ti.BytesReceived)
+
+	// Reliability metrics
+	conn.Retransmits = uint32(ti.Retransmits)
+	conn.TotalRetrans = ti.TotalRetrans
+	conn.LostPackets = ti.Lost
+}
+
+// Simple attribute structure
+type Attribute struct {
+	Type uint16
+	Data []byte
+}
+
+func parseAttributes(data []byte) []Attribute {
+	var attrs []Attribute
+
+	for len(data) >= 4 {
+		// Read attribute length and type
+		length := binary.LittleEndian.Uint16(data[0:2])
+		attrType := binary.LittleEndian.Uint16(data[2:4])
+
+		if length < 4 || int(length) > len(data) {
+			break
+		}
+
+		// Extract attribute data (skip the 4-byte header)
+		attrData := data[4:length]
+
+		attrs = append(attrs, Attribute{
+			Type: attrType,
+			Data: attrData,
+		})
+
+		// Move to next attribute (aligned to 4 bytes)
+		aligned := (length + 3) & ^uint16(3)
+		data = data[aligned:]
+	}
+
+	return attrs
+}
+
+func parseTCPInfo(data []byte) *tcp.LinuxTCPInfo {
+	if len(data) < int(unsafe.Sizeof(tcp.LinuxTCPInfo{})) {
+		return nil
+	}
+
+	// Cast the byte slice to LinuxTCPInfo struct
+	return (*tcp.LinuxTCPInfo)(unsafe.Pointer(&data[0]))
+}
+
+func getTCPStateName(state uint8) string {
+	tcpStates := map[uint8]string{
+		1:  "ESTABLISHED",
+		2:  "SYN_SENT",
+		3:  "SYN_RECV",
+		4:  "FIN_WAIT1",
+		5:  "FIN_WAIT2",
+		6:  "TIME_WAIT",
+		7:  "CLOSE",
+		8:  "CLOSE_WAIT",
+		9:  "LAST_ACK",
+		10: "LISTEN",
+		11: "CLOSING",
+	}
+
+	if name, exists := tcpStates[state]; exists {
+		return name
+	}
+	return "UNKNOWN"
 }
 
 // GetAllConnections returns both network and Unix domain socket connections
@@ -314,6 +579,7 @@ func getProcessInfo(pid int) (*processInfo, error) {
 	return info, nil
 }
 
+// parseProcNet is kept as fallback for TCP and for UDP
 func parseProcNet(path, proto string, ipVersion int, inodeMap map[int64]*processInfo) ([]Connection, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -394,25 +660,8 @@ func parseState(hexState, proto string) string {
 		return ""
 	}
 
-	tcpStates := map[int64]string{
-		0x01: "ESTABLISHED",
-		0x02: "SYN_SENT",
-		0x03: "SYN_RECV",
-		0x04: "FIN_WAIT1",
-		0x05: "FIN_WAIT2",
-		0x06: "TIME_WAIT",
-		0x07: "CLOSE",
-		0x08: "CLOSE_WAIT",
-		0x09: "LAST_ACK",
-		0x0A: "LISTEN",
-		0x0B: "CLOSING",
-	}
-
 	if strings.HasPrefix(proto, "tcp") {
-		if s, exists := tcpStates[state]; exists {
-			return s
-		}
-		return ""
+		return getTCPStateName(uint8(state))
 	}
 
 	// udp states - udp is connectionless so the kernel reuses tcp state values
@@ -523,4 +772,3 @@ func GetUnixSockets() ([]Connection, error) {
 
 	return connections, nil
 }
-

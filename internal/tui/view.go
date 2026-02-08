@@ -297,10 +297,12 @@ func (m model) renderDetail() string {
 	remoteAddr := m.resolveAddr(c.Raddr)
 	remotePort := m.resolvePort(c.Rport, c.Proto)
 
-	fields := []struct {
+	type field struct {
 		label string
 		value string
-	}{
+	}
+
+	fields := []field{
 		{"process", c.Process},
 		{"cmdline", c.Cmdline},
 		{"cwd", c.Cwd},
@@ -312,6 +314,70 @@ func (m model) renderDetail() string {
 		{"remote", fmt.Sprintf("%s:%s", remoteAddr, remotePort)},
 		{"interface", c.Interface},
 		{"inode", fmt.Sprintf("%d", c.Inode)},
+	}
+
+	if c.HasTCPInfo() {
+		tcpFields := make([]field, 0, 15)
+
+		// Latency
+		if c.RTT > 0 {
+			tcpFields = append(tcpFields, field{"rtt", fmt.Sprintf("%.2f ms", float64(c.RTT)/1000.0)})
+		}
+		if c.RTTVar > 0 {
+			tcpFields = append(tcpFields, field{"rtt variance", fmt.Sprintf("%.2f ms", float64(c.RTTVar)/1000.0)})
+		}
+		if c.MinRTT > 0 {
+			tcpFields = append(tcpFields, field{"min rtt", fmt.Sprintf("%.2f ms", float64(c.MinRTT)/1000.0)})
+		}
+
+		// Send rates
+		if c.PacingRate > 0 && c.PacingRate < ^uint64(0) {
+			mbps := c.GetPacingRateMbps()
+			tcpFields = append(tcpFields, field{"pacing rate", fmt.Sprintf("%.2f Mbps", mbps)})
+		}
+		if c.DeliveryRate > 0 {
+			mbps := c.GetDeliveryRateMbps()
+			tcpFields = append(tcpFields, field{"delivery rate", fmt.Sprintf("%.2f Mbps", mbps)})
+		}
+
+		// Congestion window
+		if c.CWND > 0 {
+			tcpFields = append(tcpFields, field{"cwnd", fmt.Sprintf("%d packets", c.CWND)})
+		}
+		if c.SSThresh > 0 {
+			tcpFields = append(tcpFields, field{"slow start threshold", fmt.Sprintf("%d", c.SSThresh)})
+		}
+
+		// MSS
+		if c.SendMSS > 0 {
+			tcpFields = append(tcpFields, field{"send mss", fmt.Sprintf("%d bytes", c.SendMSS)})
+		}
+
+		// Byte counters
+		if c.BytesSent > 0 {
+			tcpFields = append(tcpFields, field{"bytes sent", formatBytes(c.BytesSent)})
+		}
+		if c.BytesAcked > 0 {
+			tcpFields = append(tcpFields, field{"bytes acked", formatBytes(c.BytesAcked)})
+		}
+		if c.BytesReceived > 0 {
+			tcpFields = append(tcpFields, field{"bytes received", formatBytes(c.BytesReceived)})
+		}
+
+		// Retransmissions
+		if c.TotalRetrans > 0 {
+			tcpFields = append(tcpFields, field{"total retrans", fmt.Sprintf("%d", c.TotalRetrans)})
+		}
+		if c.LostPackets > 0 {
+			tcpFields = append(tcpFields, field{"lost packets", fmt.Sprintf("%d", c.LostPackets)})
+		}
+
+		// Congestion algorithm
+		if c.CongestionAlgo != "" {
+			tcpFields = append(tcpFields, field{"congestion algo", c.CongestionAlgo})
+		}
+
+		fields = append(fields, tcpFields...)
 	}
 
 	for _, f := range fields {
@@ -753,4 +819,26 @@ func (m model) formatRemote(addr string, port int, proto string) string {
 	resolvedAddr := m.resolveAddr(addr)
 	resolvedPort := m.resolvePort(port, proto)
 	return fmt.Sprintf("%s:%s", resolvedAddr, resolvedPort)
+}
+
+func formatBytes(bytes uint64) string {
+	const (
+		KB = 1024
+		MB = KB * 1024
+		GB = MB * 1024
+		TB = GB * 1024
+	)
+
+	switch {
+	case bytes >= TB:
+		return fmt.Sprintf("%.2f TB", float64(bytes)/TB)
+	case bytes >= GB:
+		return fmt.Sprintf("%.2f GB", float64(bytes)/GB)
+	case bytes >= MB:
+		return fmt.Sprintf("%.2f MB", float64(bytes)/MB)
+	case bytes >= KB:
+		return fmt.Sprintf("%.2f KB", float64(bytes)/KB)
+	default:
+		return fmt.Sprintf("%d B", bytes)
+	}
 }
